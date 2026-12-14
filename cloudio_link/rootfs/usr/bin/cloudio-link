@@ -1,0 +1,518 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# OnOfre CloudIO Link - controller
+#
+#  1. Pairing: POST /ha/addon/pairing, show the code + QR, poll until approved.
+#  2. Tunnel: write /data/frpc.toml from what CloudIO returns; s6 runs frpc.
+#  3. Heartbeat: POST /ha/addon/heartbeat every heartbeatInterval s; 403 = revoked.
+#  4. trusted_proxies: probe Home Assistant with X-Forwarded-For; fix
+#     configuration.yaml when it is safe, otherwise show the lines to add.
+#  5. Status for the ingress page: /var/www/status.json (+ qr.svg).
+#
+# Contract: https://github.com/brunohorta82/cloudio/blob/main/docs/home-assistant-remote-access.md
+# ==============================================================================
+
+# bashio turns on errexit; this is a long-running loop that handles its own errors
+set +o errexit
+
+readonly CREDS=/data/credentials.json
+readonly FRPC_TOML=/data/frpc.toml
+readonly PROXY_FLAG=/data/proxy-added
+readonly WWW=/var/www
+readonly RUN=/run/cloudio
+readonly HA_CONFIG=/homeassistant/configuration.yaml
+readonly PROXY_NET="172.30.32.0/23"
+readonly MARKER="# OnOfre CloudIO Link: Home Assistant atrás do túnel da CloudIO"
+readonly FRPC_ADMIN="http://127.0.0.1:7400"
+readonly NOTIFY_ID="onofre_cloudio_link"
+
+mkdir -p "${RUN}"
+umask 077
+
+CLOUDIO_URL="$(bashio::config 'cloudio_url' 'https://cloudio.bhonofre.pt')"
+CLOUDIO_URL="${CLOUDIO_URL%/}"
+LOG_LEVEL="$(bashio::config 'log_level' 'info')"
+[[ -z "${LOG_LEVEL}" || "${LOG_LEVEL}" == "null" ]] && LOG_LEVEL="info"
+bashio::log.level "${LOG_LEVEL}"
+
+# ------------------------------------------------------------------ state
+STATE="starting"          # starting | pairing | paired
+LAST_ERROR=""
+PAIR_ID="" POLL_SECRET="" CODE="" CODE_DISPLAY="" VERIFY_URL="" VERIFY_URL_COMPLETE=""
+PAIR_EXPIRES=0 POLL_INTERVAL=5 NEXT_POLL=0 NEXT_OPEN=0
+HOUSE_ID="" HOUSE_URL="" TUNNEL_TOKEN="" HB_URL="" HB_INTERVAL=300 NEXT_HB=0
+CLOUD_STATE="" CLOUD_AUTH="" LAST_HB_AT=""
+TUNNEL="down"             # down | connecting | up
+PROXY="unknown"           # unknown | ok | restart_needed | manual | ha_down
+NEXT_PROXY_CHECK=0 NEXT_TUNNEL_CHECK=0
+AUTH_NOTIFIED="unknown"   # first AUTHORIZED heartbeat clears an old notification
+
+# ------------------------------------------------------------------ Home Assistant info
+HA_LANG="pt"; HA_NAME="Home Assistant"; HA_VERSION=""; HA_PORT=8123; HA_SSL="false"
+ADDON_VERSION="$(bashio::app.version 2>/dev/null || true)"
+ADDON_SLUG="$(bashio::app.slug 2>/dev/null || true)"
+INSTANCE_ID=""
+
+supervisor() { # method path [json]
+  local method="$1" path="$2" body="${3:-}"
+  if [[ -z "${SUPERVISOR_TOKEN:-}" ]]; then return 1; fi
+  if [[ -n "${body}" ]]; then
+    curl -sS -m 20 -X "${method}" -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+      -H "Content-Type: application/json" -d "${body}" "http://supervisor${path}"
+  else
+    curl -sS -m 20 -X "${method}" -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" "http://supervisor${path}"
+  fi
+}
+
+load_ha_info() {
+  local info cfg
+  info="$(supervisor GET /core/info 2>/dev/null || true)"
+  if [[ -n "${info}" ]] && jq -e . >/dev/null 2>&1 <<<"${info}"; then
+    HA_VERSION="$(jq -r '.data.version // empty' <<<"${info}")"
+    HA_PORT="$(jq -r '.data.port // 8123' <<<"${info}")"
+    HA_SSL="$(jq -r '.data.ssl // false' <<<"${info}")"
+  fi
+  cfg="$(supervisor GET /core/api/config 2>/dev/null || true)"
+  if [[ -n "${cfg}" ]] && jq -e . >/dev/null 2>&1 <<<"${cfg}"; then
+    HA_LANG="$(jq -r '.language // "pt"' <<<"${cfg}")"
+    HA_NAME="$(jq -r '.location_name // "Home Assistant"' <<<"${cfg}")"
+    [[ -z "${HA_VERSION}" ]] && HA_VERSION="$(jq -r '.version // empty' <<<"${cfg}")"
+  fi
+  if [[ -f /homeassistant/.storage/core.uuid ]]; then
+    INSTANCE_ID="$(jq -r '.data.uuid // empty' /homeassistant/.storage/core.uuid 2>/dev/null || true)"
+  fi
+  [[ -z "${HA_NAME}" ]] && HA_NAME="Home Assistant"
+  return 0
+}
+
+# t "texto pt" "english text"
+t() { if [[ "${HA_LANG}" == pt* ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
+ha_scheme() { if [[ "${HA_SSL}" == "true" ]]; then echo https; else echo http; fi; }
+
+# ------------------------------------------------------------------ notifications
+notify_id() { # id title message
+  local body
+  body="$(jq -nc --arg id "$1" --arg t "$2" --arg m "$3" '{notification_id:$id,title:$t,message:$m}')"
+  supervisor POST /core/api/services/persistent_notification/create "${body}" >/dev/null 2>&1 || true
+}
+notify() { notify_id "${NOTIFY_ID}" "$1" "$2"; }
+notify_proxy() { notify_id "${NOTIFY_ID}_proxy" "$1" "$2"; }
+dismiss() { # id
+  supervisor POST /core/api/services/persistent_notification/dismiss "$(jq -nc --arg id "$1" '{notification_id:$id}')" >/dev/null 2>&1 || true
+}
+panel_link() { if [[ -n "${ADDON_SLUG}" ]]; then echo "/hassio/ingress/${ADDON_SLUG}"; else echo "/hassio/addons"; fi; }
+
+proxy_lines() {
+  printf 'http:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - %s\n' "${PROXY_NET}"
+}
+
+# ------------------------------------------------------------------ HTTP to CloudIO
+# http METHOD URL [JSON] [extra header...] -> sets HTTP_CODE and HTTP_BODY
+http() {
+  local method="$1" url="$2" body="${3:-}"
+  shift 2; [[ $# -gt 0 ]] && shift
+  local args=(-sS -m 20 -X "${method}" -o "${RUN}/resp" -w '%{http_code}' -H "Accept: application/json"
+              -H "User-Agent: onofre-cloudio-link/${ADDON_VERSION:-dev}")
+  local h; for h in "$@"; do args+=(-H "${h}"); done
+  if [[ -n "${body}" ]]; then args+=(-H "Content-Type: application/json" --data "${body}"); fi
+  : > "${RUN}/resp"
+  HTTP_CODE="$(curl "${args[@]}" "${url}" 2>"${RUN}/curl.err")" || true
+  [[ -z "${HTTP_CODE}" ]] && HTTP_CODE="000"
+  HTTP_BODY="$(cat "${RUN}/resp")"
+  bashio::log.debug "${method} ${url} -> ${HTTP_CODE}"
+}
+error_message() { jq -r '.message // empty' <<<"${HTTP_BODY}" 2>/dev/null || true; }
+
+# ------------------------------------------------------------------ status file
+write_status() {
+  local now; now="$(date +%s)"
+  local expires_in=0; (( PAIR_EXPIRES > now )) && expires_in=$(( PAIR_EXPIRES - now ))
+  jq -n \
+    --arg state "${STATE}" --arg lang "${HA_LANG}" --arg error "${LAST_ERROR}" \
+    --arg code "${CODE_DISPLAY}" --arg verify "${VERIFY_URL}" --arg verifyComplete "${VERIFY_URL_COMPLETE}" \
+    --argjson expiresIn "${expires_in}" \
+    --arg houseId "${HOUSE_ID}" --arg houseUrl "${HOUSE_URL}" \
+    --arg tunnel "${TUNNEL}" --arg cloudState "${CLOUD_STATE}" --arg auth "${CLOUD_AUTH}" --arg lastHb "${LAST_HB_AT}" \
+    --arg proxy "${PROXY}" --arg proxyLines "$(proxy_lines)" \
+    --arg cloudio "${CLOUDIO_URL}" --arg addonVersion "${ADDON_VERSION}" --arg haVersion "${HA_VERSION}" \
+    --arg updatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{state:$state, lang:$lang, error:$error,
+      pairing:{code:$code, verificationUrl:$verify, verificationUrlComplete:$verifyComplete, expiresIn:$expiresIn},
+      house:{houseId:$houseId, url:$houseUrl},
+      tunnel:$tunnel, cloudio:{url:$cloudio, state:$cloudState, authorization:$auth, lastHeartbeatAt:$lastHb},
+      proxy:{state:$proxy, lines:$proxyLines},
+      addonVersion:$addonVersion, haVersion:$haVersion, updatedAt:$updatedAt}' \
+    > "${WWW}/status.json.tmp" && chmod 644 "${WWW}/status.json.tmp" && mv -f "${WWW}/status.json.tmp" "${WWW}/status.json"
+}
+
+# ------------------------------------------------------------------ pairing
+reset_pairing() {
+  PAIR_ID="" POLL_SECRET="" CODE="" CODE_DISPLAY="" VERIFY_URL="" VERIFY_URL_COMPLETE="" PAIR_EXPIRES=0
+  rm -f "${WWW}/qr.svg"
+}
+
+open_pairing() {
+  local now body msg; now="$(date +%s)"
+  reset_pairing
+  STATE="pairing"
+  body="$(jq -nc --arg n "${HA_NAME}" --arg i "${INSTANCE_ID}" --arg h "${HA_VERSION}" --arg v "${ADDON_VERSION}" \
+          '{name:$n, instanceId:$i, haVersion:$h, addonVersion:$v} | with_entries(select(.value != ""))')"
+  http POST "${CLOUDIO_URL}/ha/addon/pairing" "${body}"
+  if [[ "${HTTP_CODE}" == "200" ]] && jq -e '.pairingId and .pollSecret and .userCode' >/dev/null 2>&1 <<<"${HTTP_BODY}"; then
+    PAIR_ID="$(jq -r .pairingId <<<"${HTTP_BODY}")"
+    POLL_SECRET="$(jq -r .pollSecret <<<"${HTTP_BODY}")"
+    CODE="$(jq -r .userCode <<<"${HTTP_BODY}")"
+    CODE_DISPLAY="$(jq -r --arg c "${CODE}" '.userCodeDisplay // $c' <<<"${HTTP_BODY}")"
+    VERIFY_URL="$(jq -r --arg d "${CLOUDIO_URL}/panel/#home-assistant/ligar" '.verificationUrl // $d' <<<"${HTTP_BODY}")"
+    VERIFY_URL_COMPLETE="$(jq -r --arg d "${CLOUDIO_URL}/panel/#home-assistant/ligar/${CODE}" '.verificationUrlComplete // $d' <<<"${HTTP_BODY}")"
+    PAIR_EXPIRES=$(( now + $(jq -r '.expiresIn // 600' <<<"${HTTP_BODY}") ))
+    POLL_INTERVAL="$(jq -r '.interval // 5' <<<"${HTTP_BODY}")"
+    (( POLL_INTERVAL < 2 )) && POLL_INTERVAL=2
+    NEXT_POLL=$(( now + POLL_INTERVAL ))
+    LAST_ERROR=""
+    if qrencode -t SVG -m 2 -o "${WWW}/qr.svg.tmp" "${VERIFY_URL_COMPLETE}"; then
+      chmod 644 "${WWW}/qr.svg.tmp"; mv -f "${WWW}/qr.svg.tmp" "${WWW}/qr.svg"
+    fi
+    bashio::log.info "Código de emparelhamento: ${CODE_DISPLAY} (válido $(( (PAIR_EXPIRES - now + 59) / 60 )) min). Escreve-o na app OnOfre ou em ${VERIFY_URL}"
+    notify "$(t 'CloudIO: código de emparelhamento' 'CloudIO: pairing code')" \
+      "$(t "Para ligar este Home Assistant à CloudIO, escreve o código **${CODE_DISPLAY}** na app OnOfre (Integrações › Home Assistant) ou abre [o painel da CloudIO](${VERIFY_URL_COMPLETE}).
+
+O código muda a cada 10 minutos. O código atual e o QR estão sempre no [painel do add-on]($(panel_link))." \
+"To connect this Home Assistant to CloudIO, enter the code **${CODE_DISPLAY}** in the OnOfre app (Integrations › Home Assistant) or open [the CloudIO panel](${VERIFY_URL_COMPLETE}).
+
+The code changes every 10 minutes. The current code and QR are always on the [add-on page]($(panel_link)).")"
+  else
+    msg="$(error_message)"
+    if [[ "${HTTP_CODE}" == "429" ]]; then
+      LAST_ERROR="$(t 'Demasiados pedidos à CloudIO; nova tentativa dentro de 1 minuto.' 'Too many requests to CloudIO; retrying in 1 minute.')"
+      NEXT_OPEN=$(( now + 60 ))
+    elif [[ "${HTTP_CODE}" == "000" ]]; then
+      LAST_ERROR="$(t 'Sem ligação à CloudIO' 'No connection to CloudIO') (${CLOUDIO_URL}): $(tail -n1 "${RUN}/curl.err")"
+      NEXT_OPEN=$(( now + 30 ))
+    else
+      LAST_ERROR="$(t 'A CloudIO respondeu' 'CloudIO answered') HTTP ${HTTP_CODE}${msg:+: ${msg}}"
+      NEXT_OPEN=$(( now + 30 ))
+    fi
+    bashio::log.warning "Não consegui abrir o emparelhamento: ${LAST_ERROR}"
+  fi
+  write_status
+}
+
+poll_pairing() {
+  local now status; now="$(date +%s)"
+  NEXT_POLL=$(( now + POLL_INTERVAL ))
+  if (( now >= PAIR_EXPIRES )); then
+    bashio::log.info "O código ${CODE_DISPLAY} expirou; a pedir um novo"
+    open_pairing; return
+  fi
+  http GET "${CLOUDIO_URL}/ha/addon/pairing/${PAIR_ID}" "" "X-Poll-Secret: ${POLL_SECRET}"
+  case "${HTTP_CODE}" in
+    200)
+      status="$(jq -r '.status // empty' <<<"${HTTP_BODY}")"
+      case "${status}" in
+        PENDING) LAST_ERROR="" ;;
+        APPROVED) paired_from_response ;;
+        REJECTED) bashio::log.warning "O código ${CODE_DISPLAY} foi recusado na CloudIO; a pedir um novo"; open_pairing; return ;;
+        EXPIRED) bashio::log.info "O código ${CODE_DISPLAY} expirou; a pedir um novo"; open_pairing; return ;;
+        COLLECTED)
+          # Credentials were handed out but never stored here (restart in between). Ask again.
+          bashio::log.warning "As credenciais deste código já foram entregues e perderam-se; a pedir um código novo"
+          open_pairing; return ;;
+        *) bashio::log.warning "Estado de emparelhamento desconhecido: ${status}" ;;
+      esac ;;
+    403|404) bashio::log.warning "Emparelhamento desconhecido na CloudIO (HTTP ${HTTP_CODE}); a pedir um novo"; open_pairing; return ;;
+    429) NEXT_POLL=$(( now + 30 )) ;;
+    000) LAST_ERROR="$(t 'Sem ligação à CloudIO; a tentar outra vez.' 'No connection to CloudIO; retrying.')"; NEXT_POLL=$(( now + 15 )) ;;
+    *) LAST_ERROR="$(t 'A CloudIO respondeu' 'CloudIO answered') HTTP ${HTTP_CODE}"; NEXT_POLL=$(( now + 15 )) ;;
+  esac
+  write_status
+}
+
+paired_from_response() {
+  if ! jq -e '.house.houseId and .house.tunnelToken and .frp' >/dev/null 2>&1 <<<"${HTTP_BODY}"; then
+    LAST_ERROR="$(t 'Resposta da CloudIO sem credenciais' 'CloudIO answer without credentials')"
+    bashio::log.error "${LAST_ERROR}"; open_pairing; return
+  fi
+  jq --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg cloudio "${CLOUDIO_URL}" '{
+      houseId: .house.houseId, url: .house.url, tunnelToken: .house.tunnelToken,
+      frp: .frp, backups: .backups,
+      heartbeatUrl: (.cloudio.heartbeatUrl // ($cloudio + "/ha/addon/heartbeat")),
+      heartbeatInterval: (.cloudio.heartbeatInterval // 300),
+      cloudioUrl: $cloudio, pairedAt: $at }' <<<"${HTTP_BODY}" > "${CREDS}.tmp" && mv -f "${CREDS}.tmp" "${CREDS}"
+  chmod 600 "${CREDS}"
+  load_credentials
+  bashio::log.info "Emparelhado: ${HOUSE_URL}"
+  reset_pairing
+  write_frpc
+  restart_frpc
+  NEXT_HB=$(( $(date +%s) + 20 ))
+  notify "$(t 'CloudIO: Home Assistant ligado' 'CloudIO: Home Assistant connected')" \
+    "$(t "Este Home Assistant já está emparelhado com a CloudIO. Endereço remoto: ${HOUSE_URL}
+
+Falta só autorizar a CloudIO no Home Assistant, na app OnOfre ou no painel da CloudIO (é o login normal do Home Assistant)." \
+"This Home Assistant is now paired with CloudIO. Remote address: ${HOUSE_URL}
+
+One step left: authorize CloudIO in Home Assistant from the OnOfre app or the CloudIO panel (your normal Home Assistant login).")"
+}
+
+load_credentials() {
+  [[ -s "${CREDS}" ]] || return 1
+  HOUSE_ID="$(jq -r '.houseId // empty' "${CREDS}")"
+  HOUSE_URL="$(jq -r '.url // empty' "${CREDS}")"
+  TUNNEL_TOKEN="$(jq -r '.tunnelToken // empty' "${CREDS}")"
+  HB_URL="$(jq -r '.heartbeatUrl // empty' "${CREDS}")"
+  HB_INTERVAL="$(jq -r '.heartbeatInterval // 300' "${CREDS}")"
+  (( HB_INTERVAL < 60 )) && HB_INTERVAL=60
+  [[ -z "${HOUSE_URL}" && -n "${HOUSE_ID}" ]] && HOUSE_URL="https://${HOUSE_ID}.casa.bhonofre.pt"
+  [[ -n "${HOUSE_ID}" && -n "${TUNNEL_TOKEN}" ]] || return 1
+  STATE="paired"
+  return 0
+}
+
+clear_credentials() { # reason
+  bashio::log.warning "A apagar as credenciais da CloudIO: $1"
+  rm -f "${CREDS}" "${FRPC_TOML}"
+  restart_frpc
+  HOUSE_ID="" HOUSE_URL="" TUNNEL_TOKEN="" CLOUD_STATE="" CLOUD_AUTH="" LAST_HB_AT="" TUNNEL="down" AUTH_NOTIFIED=""
+}
+
+# ------------------------------------------------------------------ frpc
+write_frpc() {
+  local toml host="homeassistant" level="info"
+  toml="$(jq -r '.frp.frpcToml // empty' "${CREDS}")"
+  if [[ -z "${toml}" ]]; then
+    # Build it from the structured fields (same layout CloudIO uses)
+    toml="$(jq -r '.frp as $f | [
+      "serverAddr = \"\($f.serverAddr)\"", "serverPort = \($f.serverPort // 443)", "user = \"\($f.user)\"",
+      "loginFailExit = false", "auth.method = \"token\"", "auth.token = \"\($f.authToken // "")\"",
+      "metadatas.token = \"\($f.metadatas.token)\"", "transport.protocol = \"\($f.protocol // "wss")\"",
+      "", "[[proxies]]", "name = \"\($f.proxy.name // "ha")\"", "type = \"http\"",
+      "localIP = \"127.0.0.1\"", "localPort = 8123", "subdomain = \"\($f.proxy.subdomain // $f.user)\""] | join("\n")' "${CREDS}")"
+  fi
+  case "${LOG_LEVEL}" in trace|debug) level="debug" ;; warning|error|fatal) level="warn" ;; esac
+  {
+    echo "# Gerado pelo OnOfre CloudIO Link - não editar (é reescrito a cada arranque)"
+    echo "log.to = \"console\""
+    echo "log.level = \"${level}\""
+    echo "webServer.addr = \"127.0.0.1\""
+    echo "webServer.port = 7400"
+    grep -q '^transport.heartbeatInterval' <<<"${toml}" || echo "transport.heartbeatInterval = 30"
+    grep -q '^transport.heartbeatTimeout' <<<"${toml}" || echo "transport.heartbeatTimeout = 90"
+    if [[ "${HA_SSL}" == "true" ]]; then
+      # Home Assistant serves HTTPS itself: frpc talks TLS to it (http2https plugin)
+      sed -E -e '/^(log|webServer)\./d' -e '/^local(IP|Port)[[:space:]]*=/d' <<<"${toml}"
+      echo ""
+      echo "[proxies.plugin]"
+      echo "type = \"http2https\""
+      echo "localAddr = \"${host}:${HA_PORT}\""
+    else
+      sed -E -e '/^(log|webServer)\./d' \
+             -e "s/^localIP[[:space:]]*=.*/localIP = \"${host}\"/" \
+             -e "s/^localPort[[:space:]]*=.*/localPort = ${HA_PORT}/" <<<"${toml}"
+    fi
+  } > "${FRPC_TOML}.tmp"
+  chmod 600 "${FRPC_TOML}.tmp"
+  mv -f "${FRPC_TOML}.tmp" "${FRPC_TOML}"
+  TUNNEL="connecting"
+}
+
+restart_frpc() {
+  if [[ -d /run/service/frpc ]]; then s6-svc -r /run/service/frpc 2>/dev/null || true; fi
+}
+
+check_tunnel() {
+  local st
+  NEXT_TUNNEL_CHECK=$(( $(date +%s) + 10 ))
+  if [[ "${STATE}" != "paired" ]]; then TUNNEL="down"; return; fi
+  st="$(curl -s -m 3 "${FRPC_ADMIN}/api/status" 2>/dev/null | jq -r '[.[]?[]? | .status] | first // empty' 2>/dev/null || true)"
+  if [[ "${st}" == "running" ]]; then TUNNEL="up"; else TUNNEL="connecting"; fi
+}
+
+# ------------------------------------------------------------------ heartbeat
+heartbeat() {
+  local now body state auth; now="$(date +%s)"
+  NEXT_HB=$(( now + HB_INTERVAL ))
+  body="$(jq -nc --arg v "${ADDON_VERSION}" --arg h "${HA_VERSION}" '{addonVersion:$v, haVersion:$h} | with_entries(select(.value != ""))')"
+  http POST "${HB_URL:-${CLOUDIO_URL}/ha/addon/heartbeat}" "${body}" "Authorization: Bearer ${HOUSE_ID}:${TUNNEL_TOKEN}"
+  case "${HTTP_CODE}" in
+    200)
+      state="$(jq -r '.state // empty' <<<"${HTTP_BODY}")"
+      auth="$(jq -r '.authorization // empty' <<<"${HTTP_BODY}")"
+      CLOUD_STATE="${state}" CLOUD_AUTH="${auth}" LAST_ERROR=""
+      LAST_HB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      bashio::log.debug "Heartbeat: state=${state} authorization=${auth}"
+      if [[ "${auth}" == "NONE" || "${auth}" == "EXPIRED" ]]; then
+        if [[ "${AUTH_NOTIFIED}" != "${auth}" ]]; then
+          AUTH_NOTIFIED="${auth}"
+          bashio::log.info "Falta autorizar a CloudIO no Home Assistant (${auth})"
+          notify "$(t 'CloudIO: falta autorizar' 'CloudIO: authorization needed')" \
+            "$(t 'O túnel está ligado, mas a CloudIO ainda não está autorizada neste Home Assistant (ou a autorização expirou). Abre a app OnOfre ou o painel da CloudIO e toca em «Autorizar».' \
+                 'The tunnel is up, but CloudIO is not authorized in this Home Assistant (or the authorization expired). Open the OnOfre app or the CloudIO panel and tap «Authorize».')"
+        fi
+      elif [[ -n "${AUTH_NOTIFIED}" ]]; then
+        AUTH_NOTIFIED=""; dismiss "${NOTIFY_ID}"
+      fi ;;
+    403|409)
+      bashio::log.warning "A CloudIO revogou o acesso remoto desta casa (HTTP ${HTTP_CODE}); volto ao emparelhamento"
+      clear_credentials "acesso revogado"
+      notify_id "${NOTIFY_ID}_revoked" "$(t 'CloudIO: acesso remoto revogado' 'CloudIO: remote access revoked')" \
+        "$(t "O acesso remoto deste Home Assistant foi revogado na CloudIO. Para voltar a ligar, usa o novo código no [painel do add-on]($(panel_link))." \
+             "Remote access for this Home Assistant was revoked in CloudIO. To reconnect, use the new code on the [add-on page]($(panel_link)).")"
+      open_pairing; return ;;
+    000) LAST_ERROR="$(t 'Sem ligação à CloudIO (heartbeat); o túnel continua.' 'No connection to CloudIO (heartbeat); the tunnel keeps running.')"; NEXT_HB=$(( now + 60 )) ;;
+    *) LAST_ERROR="$(t 'Heartbeat recusado' 'Heartbeat refused'): HTTP ${HTTP_CODE} $(error_message)"; NEXT_HB=$(( now + 60 )) ;;
+  esac
+  write_status
+}
+
+# ------------------------------------------------------------------ trusted_proxies
+probe_proxy() { # 200 when Home Assistant accepts a request forwarded by this add-on
+  local k=(); [[ "${HA_SSL}" == "true" ]] && k=(-k)
+  curl -s "${k[@]}" -m 10 -o /dev/null -w '%{http_code}' -H "X-Forwarded-For: 203.0.113.10" \
+    "$(ha_scheme)://homeassistant:${HA_PORT}/manifest.json" 2>/dev/null || true
+}
+
+has_http_block() { grep -qE '^http:' "${HA_CONFIG}" 2>/dev/null; }
+has_marker() { grep -qF "${MARKER}" "${HA_CONFIG}" 2>/dev/null; }
+
+# shellcheck disable=SC2094  # reads the last byte, then appends: intended
+add_http_block() {
+  local backup check
+  backup="${HA_CONFIG%.yaml}.cloudio-link-$(date +%Y%m%d-%H%M%S).bak"
+  cp -p "${HA_CONFIG}" "${backup}" || { bashio::log.error "Não consegui fazer a cópia de segurança de ${HA_CONFIG}"; return 1; }
+  {
+    # keep the file ending in a newline before appending
+    [[ -n "$(tail -c1 "${HA_CONFIG}")" ]] && echo ""
+    echo ""
+    echo "${MARKER}"
+    proxy_lines
+  } >> "${HA_CONFIG}"
+  touch "${PROXY_FLAG}"
+  check="$(supervisor POST /core/check 2>/dev/null || true)"
+  if [[ "$(jq -r '.result // empty' <<<"${check}" 2>/dev/null)" == "error" ]]; then
+    bashio::log.error "A configuração ficou inválida com o bloco http: ($(jq -r '.message // empty' <<<"${check}")); reponho a cópia"
+    cp -p "${backup}" "${HA_CONFIG}"
+    return 1
+  fi
+  bashio::log.info "Juntei o bloco http: (use_x_forwarded_for/trusted_proxies) ao configuration.yaml. Cópia: $(basename "${backup}")"
+  return 0
+}
+
+check_proxy() {
+  local now code line previous="${PROXY}"; now="$(date +%s)"
+  code="$(probe_proxy)"
+  case "${code}" in
+    200|401|404) PROXY="ok" ;;
+    400)
+      if has_marker; then
+        PROXY="restart_needed"
+      elif has_http_block || [[ ! -f "${HA_CONFIG}" ]]; then
+        PROXY="manual"
+      elif [[ -f "${PROXY_FLAG}" ]]; then
+        # Added once and removed by someone: respect that, show the lines instead
+        PROXY="manual"
+      elif add_http_block; then
+        PROXY="restart_needed"
+      else
+        PROXY="manual"
+      fi ;;
+    000|"") PROXY="ha_down" ;;
+    *) PROXY="unknown" ;;
+  esac
+  if [[ "${PROXY}" == "ok" ]]; then NEXT_PROXY_CHECK=$(( now + 600 )); else NEXT_PROXY_CHECK=$(( now + 120 )); fi
+  if [[ "${PROXY}" != "${previous}" ]]; then
+    bashio::log.info "Proxy do Home Assistant: ${PROXY} (HTTP ${code:-000})"
+    case "${PROXY}" in
+      ok) dismiss "${NOTIFY_ID}_proxy" ;;
+      restart_needed)
+        notify_proxy "$(t 'CloudIO: reinicia o Home Assistant' 'CloudIO: restart Home Assistant')" \
+          "$(t "Juntei ao configuration.yaml as linhas que deixam o Home Assistant aceitar pedidos pelo túnel da CloudIO (ficou uma cópia de segurança ao lado). Falta reiniciar o Home Assistant uma vez: [abre o add-on]($(panel_link)) e toca em «Reiniciar Home Assistant», ou usa Definições › Sistema › Reiniciar." \
+               "I added the lines that let Home Assistant accept requests through the CloudIO tunnel to configuration.yaml (a backup was kept next to it). Home Assistant needs one restart: [open the add-on]($(panel_link)) and tap «Restart Home Assistant», or use Settings › System › Restart.")" ;;
+      manual)
+        bashio::log.warning "O configuration.yaml já tem um bloco http: (não lhe mexo). Junta-lhe estas linhas e reinicia o Home Assistant:"
+        while IFS= read -r line; do bashio::log.warning "    ${line}"; done < <(proxy_lines)
+        # shellcheck disable=SC2016  # backticks are Markdown here, not command substitution
+        notify_proxy "$(t 'CloudIO: falta uma alteração no configuration.yaml' 'CloudIO: configuration.yaml needs a change')" \
+          "$(t 'O teu configuration.yaml já tem um bloco `http:` e o add-on não lhe mexe. Junta-lhe isto e reinicia o Home Assistant:' \
+               'Your configuration.yaml already has an `http:` block, so the add-on leaves it alone. Add this to it and restart Home Assistant:')
+$(printf '\n%s\n' '```yaml')
+$(proxy_lines)
+$(printf '%s' '```')" ;;
+    esac
+  fi
+}
+
+restart_ha() {
+  local check
+  check="$(supervisor POST /core/check 2>/dev/null || true)"
+  if [[ "$(jq -r '.result // empty' <<<"${check}" 2>/dev/null)" != "ok" ]]; then
+    LAST_ERROR="$(t 'A configuração do Home Assistant tem erros; não reiniciei' 'Home Assistant configuration has errors; not restarting'): $(jq -r '.message // empty' <<<"${check}" 2>/dev/null)"
+    bashio::log.error "${LAST_ERROR}"; write_status; return
+  fi
+  bashio::log.info "A reiniciar o Home Assistant a pedido do painel do add-on"
+  supervisor POST /core/restart >/dev/null 2>&1 || true
+  NEXT_PROXY_CHECK=$(( $(date +%s) + 60 ))
+}
+
+# ------------------------------------------------------------------ requests from the ingress page
+handle_requests() {
+  if [[ -f "${RUN}/req-unpair" ]]; then
+    rm -f "${RUN}/req-unpair"
+    if [[ "${STATE}" == "paired" ]]; then
+      clear_credentials "desemparelhado no painel do add-on"
+      dismiss "${NOTIFY_ID}"
+      open_pairing
+    fi
+  fi
+  if [[ -f "${RUN}/req-newcode" ]]; then
+    rm -f "${RUN}/req-newcode"
+    [[ "${STATE}" != "paired" ]] && open_pairing
+  fi
+  if [[ -f "${RUN}/req-restart" ]]; then
+    rm -f "${RUN}/req-restart"; restart_ha
+  fi
+  if [[ -f "${RUN}/req-recheck" ]]; then
+    rm -f "${RUN}/req-recheck"; check_proxy; check_tunnel; write_status
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------ main
+load_ha_info
+bashio::log.info "OnOfre CloudIO Link ${ADDON_VERSION} | CloudIO ${CLOUDIO_URL} | Home Assistant ${HA_VERSION:-?} ($(ha_scheme), porta ${HA_PORT})"
+
+if [[ -s "${CREDS}" ]] && [[ "$(jq -r '.cloudioUrl // empty' "${CREDS}")" != "${CLOUDIO_URL}" ]]; then
+  clear_credentials "o endereço da CloudIO mudou"
+fi
+
+if load_credentials; then
+  bashio::log.info "Emparelhado como ${HOUSE_URL}"
+  write_frpc          # re-applies the Home Assistant port/SSL on every start
+  restart_frpc
+  NEXT_HB=$(( $(date +%s) + 10 ))
+else
+  rm -f "${FRPC_TOML}"
+  open_pairing
+fi
+check_proxy
+write_status
+
+tick=0
+while true; do
+  now="$(date +%s)"
+  handle_requests
+  if [[ "${STATE}" == "paired" ]]; then
+    (( now >= NEXT_HB )) && heartbeat
+    (( now >= NEXT_TUNNEL_CHECK )) && check_tunnel
+  elif [[ -n "${PAIR_ID}" ]]; then
+    (( now >= NEXT_POLL )) && poll_pairing
+  elif (( now >= NEXT_OPEN )); then
+    open_pairing
+  fi
+  (( now >= NEXT_PROXY_CHECK )) && check_proxy
+  tick=$(( tick + 1 ))
+  (( tick % 3 == 0 )) && write_status
+  sleep 1
+done

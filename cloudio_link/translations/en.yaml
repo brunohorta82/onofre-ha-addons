@@ -1,0 +1,9 @@
+configuration:
+  cloudio_url:
+    name: CloudIO address
+    description: >-
+      CloudIO server used for pairing and status. Leave the default unless
+      you were told otherwise.
+  log_level:
+    name: Log level
+    description: How much detail the add-on writes to its log.

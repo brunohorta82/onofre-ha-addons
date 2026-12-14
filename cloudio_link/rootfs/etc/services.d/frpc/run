@@ -1,0 +1,10 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Tunnel client. Waits until the add-on is paired (/data/frpc.toml exists).
+# s6 restarts it whenever it exits (connection lost, new pairing, ...).
+# ==============================================================================
+while [[ ! -s /data/frpc.toml ]]; do
+  sleep 3
+done
+bashio::log.info "A ligar o túnel (frpc $(frpc -v))"
+exec frpc -c /data/frpc.toml

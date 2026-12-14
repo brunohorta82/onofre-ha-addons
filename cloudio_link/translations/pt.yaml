@@ -1,0 +1,9 @@
+configuration:
+  cloudio_url:
+    name: Endereço da CloudIO
+    description: >-
+      Servidor da CloudIO usado para emparelhar e para o estado. Deixa o
+      valor por omissão, a não ser que te digam outro.
+  log_level:
+    name: Nível de registo
+    description: Quanto detalhe o add-on escreve no registo.

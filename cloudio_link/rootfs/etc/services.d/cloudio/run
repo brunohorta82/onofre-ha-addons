@@ -1,0 +1,5 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# OnOfre CloudIO Link: pairing, heartbeat, trusted_proxies and status page data
+# ==============================================================================
+exec /usr/bin/cloudio-link

@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OnOfre CloudIO Link</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --fg:#1c1f24; --muted:#5f6670; --line:#e3e6ea; --accent:#0a84ff;
+          --ok:#1f9d55; --warn:#d98200; --bad:#d64545; --code:#f0f2f5; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111418; --card:#1b1f24; --fg:#e8eaed; --muted:#9aa1ab; --line:#2b3138; --code:#242a31; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px 48px; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:18px; }
+  header img { width:40px; height:40px; border-radius:10px; }
+  header h1 { font-size:20px; margin:0; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:14px; }
+  .card h2 { font-size:16px; margin:0 0 12px; }
+  .pair { display:flex; gap:24px; align-items:center; flex-wrap:wrap; }
+  .code { font:600 40px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:4px; margin:6px 0 10px; }
+  .qr { width:200px; height:200px; background:#fff; border-radius:12px; padding:8px; border:1px solid var(--line); }
+  .qr img { width:100%; height:100%; display:block; }
+  .muted { color:var(--muted); }
+  .small { font-size:13px; }
+  ol { margin:8px 0 0; padding-left:20px; }
+  .rows { display:grid; grid-template-columns: 170px 1fr; gap:10px 14px; align-items:center; }
+  .rows div:nth-child(odd) { color:var(--muted); }
+  .badge { display:inline-flex; align-items:center; gap:6px; font-weight:600; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .ok .dot { background:var(--ok); } .ok { color:var(--ok); }
+  .warn .dot { background:var(--warn); } .warn { color:var(--warn); }
+  .bad .dot { background:var(--bad); } .bad { color:var(--bad); }
+  a { color:var(--accent); }
+  pre { background:var(--code); border-radius:10px; padding:12px; overflow:auto; font-size:13px; margin:10px 0; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:14px; }
+  button { font:inherit; font-weight:600; border-radius:10px; padding:9px 14px; cursor:pointer;
+           border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { color:var(--bad); }
+  .alert { border-left:4px solid var(--warn); }
+  .alert.bad { border-left-color:var(--bad); color:inherit; }
+  .hidden { display:none !important; }
+  footer { color:var(--muted); font-size:12px; text-align:center; margin-top:18px; }
+  @media (max-width:560px) { .rows { grid-template-columns: 1fr; gap:2px; } .rows div:nth-child(even) { margin-bottom:8px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="icon.png" alt="">
+    <div><h1>OnOfre CloudIO Link</h1><p data-i18n="subtitle"></p></div>
+  </header>
+
+  <section id="error" class="card alert bad hidden"><span id="errorText"></span></section>
+
+  <section id="pairing" class="card hidden">
+    <h2 data-i18n="pairTitle"></h2>
+    <div class="pair">
+      <div class="qr"><img id="qr" alt="QR"></div>
+      <div>
+        <div class="muted small" data-i18n="yourCode"></div>
+        <div class="code" id="code">····-····</div>
+        <div class="muted small" id="expires"></div>
+        <ol class="small">
+          <li data-i18n="step1"></li>
+          <li data-i18n="step2"></li>
+          <li data-i18n="step3"></li>
+        </ol>
+        <div class="actions">
+          <a id="verify" target="_blank" rel="noopener"><button class="primary" data-i18n="openPanel"></button></a>
+          <button data-action="newcode" data-i18n="newCode"></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="paired" class="card hidden">
+    <h2 data-i18n="pairedTitle"></h2>
+    <div class="rows">
+      <div data-i18n="address"></div><div><a id="houseUrl" target="_blank" rel="noopener"></a></div>
+      <div data-i18n="tunnel"></div><div id="tunnel"></div>
+      <div data-i18n="cloudio"></div><div id="cloudState"></div>
+      <div data-i18n="authorization"></div><div id="auth"></div>
+    </div>
+    <div class="actions">
+      <a id="openHouse" target="_blank" rel="noopener"><button class="primary" data-i18n="openRemote"></button></a>
+      <button class="danger" data-action="unpair" data-i18n="unpair"></button>
+    </div>
+  </section>
+
+  <section id="proxy" class="card alert hidden">
+    <h2 id="proxyTitle"></h2>
+    <p id="proxyText"></p>
+    <pre id="proxyLines"></pre>
+    <div class="actions">
+      <button class="primary hidden" id="restartBtn" data-action="restart" data-i18n="restart"></button>
+      <button data-action="recheck" data-i18n="recheck"></button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="rows small">
+      <div data-i18n="haProxy"></div><div id="proxyState"></div>
+      <div data-i18n="server"></div><div id="server"></div>
+      <div data-i18n="versions"></div><div id="versions"></div>
+    </div>
+  </section>
+  <footer data-i18n="footer"></footer>
+</main>
+<script>
+const T = {
+  pt: {
+    subtitle: "Acesso remoto ao Home Assistant pela CloudIO",
+    pairTitle: "Ligar este Home Assistant à CloudIO",
+    yourCode: "Código de emparelhamento",
+    expires: "Válido mais {m} min. Depois aparece um código novo sozinho.",
+    step1: "Abre a app OnOfre › Integrações › Home Assistant, ou o painel da CloudIO.",
+    step2: "Lê este QR com a app ou escreve o código.",
+    step3: "Entra com a tua conta do Home Assistant para autorizar a CloudIO.",
+    openPanel: "Abrir no painel da CloudIO",
+    newCode: "Gerar outro código",
+    pairedTitle: "Emparelhado com a CloudIO",
+    address: "Endereço remoto",
+    tunnel: "Túnel",
+    cloudio: "Estado na CloudIO",
+    authorization: "Autorização da CloudIO",
+    openRemote: "Abrir o endereço remoto",
+    unpair: "Desemparelhar",
+    unpairConfirm: "Desemparelhar este Home Assistant? O túnel desliga-se e aparece um código novo. Para revogar também na CloudIO, usa «Acessos» na app.",
+    restart: "Reiniciar Home Assistant",
+    restartConfirm: "Reiniciar o Home Assistant agora? Fica indisponível durante cerca de um minuto.",
+    recheck: "Verificar outra vez",
+    haProxy: "Proxy no Home Assistant",
+    server: "Servidor CloudIO",
+    versions: "Versões",
+    footer: "OnOfre CloudIO Link · os teus dados ficam no teu Home Assistant; a CloudIO só encaminha a ligação.",
+    up: "Ligado", connecting: "A ligar…", down: "Desligado",
+    st_ONLINE: "Online", st_AUTH_REQUIRED: "Falta autorizar", st_AUTH_EXPIRED: "Autorização expirada",
+    st_TUNNEL_DOWN: "Túnel em baixo", st_REVOKED: "Revogado", st_: "A aguardar o primeiro contacto…",
+    au_AUTHORIZED: "Autorizada", au_LEGACY: "Autorizada (token antigo)", au_NONE: "Por autorizar: abre a app OnOfre e toca em «Autorizar»",
+    au_EXPIRED: "Expirada: autoriza de novo na app OnOfre", au_: "—",
+    px_ok: "Configurado", px_restart_needed: "Falta reiniciar o Home Assistant", px_manual: "Falta uma alteração no configuration.yaml",
+    px_ha_down: "O Home Assistant não respondeu", px_unknown: "A verificar…",
+    proxyRestartTitle: "Falta reiniciar o Home Assistant",
+    proxyRestartText: "O add-on juntou estas linhas ao configuration.yaml (com uma cópia de segurança ao lado). Reinicia o Home Assistant uma vez para as aplicar.",
+    proxyManualTitle: "Junta estas linhas ao configuration.yaml",
+    proxyManualText: "O teu configuration.yaml já tem um bloco http: e o add-on não lhe mexe. Junta-lhe estas linhas (sem repetir «http:») e reinicia o Home Assistant. Sem isto, o Home Assistant responde «400 Bad Request» pelo endereço remoto.",
+    done: "Pedido enviado."
+  },
+  en: {
+    subtitle: "Remote access to Home Assistant through CloudIO",
+    pairTitle: "Connect this Home Assistant to CloudIO",
+    yourCode: "Pairing code",
+    expires: "Valid for {m} more min. A new code then appears by itself.",
+    step1: "Open the OnOfre app › Integrations › Home Assistant, or the CloudIO panel.",
+    step2: "Scan this QR with the app or type the code.",
+    step3: "Sign in with your Home Assistant account to authorize CloudIO.",
+    openPanel: "Open in the CloudIO panel",
+    newCode: "Get another code",
+    pairedTitle: "Paired with CloudIO",
+    address: "Remote address",
+    tunnel: "Tunnel",
+    cloudio: "CloudIO status",
+    authorization: "CloudIO authorization",
+    openRemote: "Open the remote address",
+    unpair: "Unpair",
+    unpairConfirm: "Unpair this Home Assistant? The tunnel goes down and a new code appears. To revoke it in CloudIO too, use «Access» in the app.",
+    restart: "Restart Home Assistant",
+    restartConfirm: "Restart Home Assistant now? It is unavailable for about a minute.",
+    recheck: "Check again",
+    haProxy: "Proxy in Home Assistant",
+    server: "CloudIO server",
+    versions: "Versions",
+    footer: "OnOfre CloudIO Link · your data stays in your Home Assistant; CloudIO only forwards the connection.",
+    up: "Connected", connecting: "Connecting…", down: "Disconnected",
+    st_ONLINE: "Online", st_AUTH_REQUIRED: "Authorization needed", st_AUTH_EXPIRED: "Authorization expired",
+    st_TUNNEL_DOWN: "Tunnel down", st_REVOKED: "Revoked", st_: "Waiting for the first contact…",
+    au_AUTHORIZED: "Authorized", au_LEGACY: "Authorized (legacy token)", au_NONE: "Not authorized: open the OnOfre app and tap «Authorize»",
+    au_EXPIRED: "Expired: authorize again in the OnOfre app", au_: "—",
+    px_ok: "Configured", px_restart_needed: "Home Assistant needs a restart", px_manual: "configuration.yaml needs a change",
+    px_ha_down: "Home Assistant did not answer", px_unknown: "Checking…",
+    proxyRestartTitle: "Restart Home Assistant",
+    proxyRestartText: "The add-on added these lines to configuration.yaml (with a backup next to it). Restart Home Assistant once to apply them.",
+    proxyManualTitle: "Add these lines to configuration.yaml",
+    proxyManualText: "Your configuration.yaml already has an http: block, so the add-on leaves it alone. Add these lines to it (without repeating «http:») and restart Home Assistant. Without this, Home Assistant answers «400 Bad Request» on the remote address.",
+    done: "Request sent."
+  }
+};
+let L = T[(navigator.language || "pt").toLowerCase().startsWith("pt") ? "pt" : "en"];
+const $ = (id) => document.getElementById(id);
+function applyI18n() { document.querySelectorAll("[data-i18n]").forEach(e => e.textContent = L[e.dataset.i18n] || ""); }
+function badge(el, text, cls) { el.innerHTML = ""; const s = document.createElement("span"); s.className = "badge " + cls;
+  const d = document.createElement("span"); d.className = "dot"; s.appendChild(d); s.appendChild(document.createTextNode(text)); el.appendChild(s); }
+let lastQr = "", expiresAt = 0;
+function render(s) {
+  if (s.lang) { const want = s.lang.toLowerCase().startsWith("pt") ? T.pt : T.en; if (want !== L) { L = want; applyI18n(); } }
+  $("error").classList.toggle("hidden", !s.error); $("errorText").textContent = s.error || "";
+  const pairing = s.state !== "paired";
+  $("pairing").classList.toggle("hidden", !pairing);
+  $("paired").classList.toggle("hidden", pairing);
+  if (pairing) {
+    $("code").textContent = s.pairing.code || "····-····";
+    $("verify").href = s.pairing.verificationUrlComplete || s.pairing.verificationUrl || "#";
+    if (s.pairing.code && s.pairing.code !== lastQr) { $("qr").src = "qr.svg?c=" + encodeURIComponent(s.pairing.code); lastQr = s.pairing.code; }
+    expiresAt = Date.now() + (s.pairing.expiresIn || 0) * 1000;
+  } else {
+    $("houseUrl").textContent = s.house.url; $("houseUrl").href = s.house.url; $("openHouse").href = s.house.url;
+    badge($("tunnel"), L[s.tunnel] || s.tunnel, s.tunnel === "up" ? "ok" : (s.tunnel === "connecting" ? "warn" : "bad"));
+    const st = s.cloudio.state || "";
+    badge($("cloudState"), L["st_" + st] || st, st === "ONLINE" ? "ok" : (st === "" || st === "AUTH_REQUIRED" ? "warn" : "bad"));
+    const au = s.cloudio.authorization || "";
+    badge($("auth"), L["au_" + au] || au, (au === "AUTHORIZED" || au === "LEGACY") ? "ok" : (au === "" ? "" : "warn"));
+  }
+  const px = s.proxy.state;
+  badge($("proxyState"), L["px_" + px] || px, px === "ok" ? "ok" : (px === "unknown" ? "" : "warn"));
+  const showProxy = px === "restart_needed" || px === "manual";
+  $("proxy").classList.toggle("hidden", !showProxy);
+  if (showProxy) {
+    $("proxyTitle").textContent = px === "manual" ? L.proxyManualTitle : L.proxyRestartTitle;
+    $("proxyText").textContent = px === "manual" ? L.proxyManualText : L.proxyRestartText;
+    $("proxyLines").textContent = s.proxy.lines;
+    $("restartBtn").classList.toggle("hidden", px !== "restart_needed");
+  }
+  $("server").textContent = s.cloudio.url || "";
+  $("versions").textContent = "add-on " + (s.addonVersion || "?") + " · Home Assistant " + (s.haVersion || "?");
+}
+function tickExpiry() {
+  const m = Math.max(0, Math.ceil((expiresAt - Date.now()) / 60000));
+  $("expires").textContent = expiresAt ? L.expires.replace("{m}", m) : "";
+}
+async function refresh() {
+  try { const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" }); if (r.ok) render(await r.json()); } catch (e) {}
+}
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("[data-action]"); if (!b) return;
+  const a = b.dataset.action;
+  if (a === "unpair" && !confirm(L.unpairConfirm)) return;
+  if (a === "restart" && !confirm(L.restartConfirm)) return;
+  b.disabled = true;
+  try { await fetch("cgi-bin/" + a, { method: "POST" }); } catch (e) {}
+  setTimeout(() => { b.disabled = false; refresh(); }, 1500);
+});
+applyI18n(); refresh(); setInterval(refresh, 3000); setInterval(tickExpiry, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# https://developers.home-assistant.io/docs/add-ons/repository
+name: OnOfre Home Assistant add-ons
+url: "https://github.com/brunohorta82/onofre-ha-addons"
+maintainer: Bruno Horta <brunohorta82@users.noreply.github.com>

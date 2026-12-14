@@ -1,0 +1,6 @@
+#!/usr/bin/env bashio
+declare exit_code=${1}
+if [[ "${exit_code}" -ne 0 ]] && [[ "${exit_code}" -ne 256 ]]; then
+  bashio::log.warning "O túnel parou (código ${exit_code}); volto a tentar dentro de 10 s"
+  sleep 4
+fi

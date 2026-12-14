@@ -1,0 +1,7 @@
+#!/usr/bin/env bashio
+# Restart the controller after a crash (with a small pause), never halt the add-on
+declare exit_code=${1}
+if [[ "${exit_code}" -ne 0 ]] && [[ "${exit_code}" -ne 256 ]]; then
+  bashio::log.warning "O controlador terminou com o código ${exit_code}; volto a arrancar"
+  sleep 3
+fi

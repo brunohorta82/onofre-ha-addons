@@ -1,0 +1,10 @@
+#!/bin/sh
+# Ingress action: the controller picks the request up within a second
+printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+if [ "${REQUEST_METHOD}" != "POST" ]; then
+  echo '{"ok":false,"error":"method"}'
+  exit 0
+fi
+mkdir -p /run/cloudio
+touch /run/cloudio/req-unpair
+echo '{"ok":true}'

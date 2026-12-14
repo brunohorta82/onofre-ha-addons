@@ -1,0 +1,5 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Ingress page (only reachable through Home Assistant: 172.30.32.2)
+# ==============================================================================
+exec httpd -f -p 8099 -h /var/www -c /etc/httpd.conf
