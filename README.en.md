@@ -6,11 +6,13 @@
 
 | Add-on | What for |
 |---|---|
-| [**OnOfre CloudIO Link**](cloudio_link/) | Remote access to your Home Assistant through CloudIO, without Nabu Casa, HA Link or opening router ports. |
+| [**OnOfre CloudIO Link**](cloudio_link/) | Access your Home Assistant away from home, securely and hassle-free. |
 
 ## OnOfre CloudIO Link
 
 ### What it is
+
+Access your Home Assistant away from home, securely and hassle-free.
 
 It connects your Home Assistant to [CloudIO](https://cloudio.bhonofre.pt) through a secure outbound tunnel. You get:
 
@@ -19,7 +21,7 @@ It connects your Home Assistant to [CloudIO](https://cloudio.bhonofre.pt) throug
 - **Control from the OnOfre apps** (iOS and Android) and the CloudIO panel.
 - **Alexa** with your Home Assistant devices, through the CloudIO bridge.
 
-It replaces Nabu Casa (Home Assistant Cloud) or HA Link for remote access. No static IP, dynamic DNS, port forwarding
+No static IP, dynamic DNS, port forwarding
 or certificates; it works behind any router, CGNAT or mobile network.
 
 <p align="center">

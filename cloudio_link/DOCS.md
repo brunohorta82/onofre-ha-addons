@@ -1,6 +1,6 @@
 # OnOfre CloudIO Link
 
-Acesso remoto ao teu Home Assistant pela CloudIO, sem Nabu Casa, sem HA Link e sem abrir portas no router.
+Acede ao teu Home Assistant fora de casa, de forma segura e sem complicações.
 Ficas com um endereço `https://<id-da-casa>.casa.bhonofre.pt`, controlo nas apps OnOfre e Alexa.
 
 Guia completo, com imagens: <https://github.com/brunohorta82/onofre-ha-addons#readme>
@@ -67,7 +67,7 @@ teu Home Assistant. As credenciais da casa ficam em `/data` do add-on. Backups: 
 
 ## English
 
-Remote access to Home Assistant through CloudIO: start the add-on, open it, enter the 8-character code (or scan the
+Access your Home Assistant away from home, securely and hassle-free. Start the add-on, open it, enter the 8-character code (or scan the
 QR) in the **OnOfre app › Integrations › Home Assistant** or the CloudIO panel, then **Authorize** with your normal
 Home Assistant login. Home Assistant needs `http: use_x_forwarded_for: true` and `trusted_proxies: [172.30.32.0/23]`:
 the add-on adds them when there is no `http:` block (backup + config check, then one restart); if you already have

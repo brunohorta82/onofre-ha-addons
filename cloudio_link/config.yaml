@@ -3,8 +3,7 @@ name: OnOfre CloudIO Link
 version: "0.1.0"
 slug: cloudio_link
 description: >-
-  Acesso remoto ao Home Assistant pela CloudIO, sem Nabu Casa, sem HA Link e
-  sem abrir portas no router.
+  Acede ao teu Home Assistant fora de casa, de forma segura e sem complicações.
 url: "https://github.com/brunohorta82/onofre-ha-addons/tree/main/cloudio_link"
 arch:
   - aarch64

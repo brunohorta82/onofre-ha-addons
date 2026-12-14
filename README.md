@@ -8,13 +8,15 @@ Este repositório tem os add-ons da OnOfre para o Home Assistant. Para já tem u
 
 | Add-on | Para quê |
 |---|---|
-| [**OnOfre CloudIO Link**](cloudio_link/) | Acesso remoto ao teu Home Assistant pela CloudIO, sem Nabu Casa, sem HA Link e sem abrir portas no router. |
+| [**OnOfre CloudIO Link**](cloudio_link/) | Acede ao teu Home Assistant fora de casa, de forma segura e sem complicações. |
 
 ---
 
 ## OnOfre CloudIO Link
 
 ### O que é
+
+Acede ao teu Home Assistant fora de casa, de forma segura e sem complicações.
 
 O OnOfre CloudIO Link liga o teu Home Assistant à [CloudIO](https://cloudio.bhonofre.pt) por um túnel seguro.
 A partir daí tens:
@@ -24,7 +26,7 @@ A partir daí tens:
 - **Controlo nas apps OnOfre** (iOS e Android) e no painel da CloudIO.
 - **Alexa** com os dispositivos do Home Assistant, pela ponte da CloudIO.
 
-Substitui a Nabu Casa (Home Assistant Cloud) ou o HA Link para o acesso remoto. Não precisas de IP fixo, DNS
+Não precisas de IP fixo, DNS
 dinâmico, port forwarding nem de certificados: o túnel sai do teu Home Assistant para a CloudIO, por isso
 funciona atrás de qualquer router, CGNAT ou rede móvel.
 
