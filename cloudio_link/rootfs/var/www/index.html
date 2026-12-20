@@ -25,6 +25,7 @@
   .qr { width:200px; height:200px; background:#fff; border-radius:12px; padding:8px; border:1px solid var(--line); }
   .qr img { width:100%; height:100%; display:block; }
   .muted { color:var(--muted); }
+  .checked { color:var(--muted); font-size:12px; font-weight:400; }
   .small { font-size:13px; }
   ol { margin:8px 0 0; padding-left:20px; }
   .rows { display:grid; grid-template-columns: 170px 1fr; gap:10px 14px; align-items:center; }
@@ -128,6 +129,7 @@ const T = {
     tunnel: "Túnel",
     cloudio: "Estado na CloudIO",
     authorization: "Autorização da CloudIO",
+    checkedNow: "verificado agora", checkedAgo: "verificado há {m} min",
     openRemote: "Abrir o endereço remoto",
     unpair: "Desemparelhar",
     unpairConfirm: "Desemparelhar este Home Assistant? O túnel desliga-se e aparece um código novo. Para revogar também na CloudIO, usa «Acessos» na app.",
@@ -166,6 +168,7 @@ const T = {
     tunnel: "Tunnel",
     cloudio: "CloudIO status",
     authorization: "CloudIO authorization",
+    checkedNow: "checked just now", checkedAgo: "checked {m} min ago",
     openRemote: "Open the remote address",
     unpair: "Unpair",
     unpairConfirm: "Unpair this Home Assistant? The tunnel goes down and a new code appears. To revoke it in CloudIO too, use «Access» in the app.",
@@ -195,7 +198,7 @@ const $ = (id) => document.getElementById(id);
 function applyI18n() { document.querySelectorAll("[data-i18n]").forEach(e => e.textContent = L[e.dataset.i18n] || ""); }
 function badge(el, text, cls) { el.innerHTML = ""; const s = document.createElement("span"); s.className = "badge " + cls;
   const d = document.createElement("span"); d.className = "dot"; s.appendChild(d); s.appendChild(document.createTextNode(text)); el.appendChild(s); }
-let lastQr = "", expiresAt = 0;
+let lastQr = "", expiresAt = 0, lastHb = 0;
 function render(s) {
   if (s.lang) { const want = s.lang.toLowerCase().startsWith("pt") ? T.pt : T.en; if (want !== L) { L = want; applyI18n(); } }
   $("error").classList.toggle("hidden", !s.error); $("errorText").textContent = s.error || "";
@@ -214,6 +217,8 @@ function render(s) {
     badge($("cloudState"), L["st_" + st] || st, st === "ONLINE" ? "ok" : (st === "" || st === "AUTH_REQUIRED" ? "warn" : "bad"));
     const au = s.cloudio.authorization || "";
     badge($("auth"), L["au_" + au] || au, (au === "AUTHORIZED" || au === "LEGACY") ? "ok" : (au === "" ? "" : "warn"));
+    lastHb = s.cloudio.lastHeartbeatAt ? Date.parse(s.cloudio.lastHeartbeatAt) : 0;
+    tickChecked();
   }
   const px = s.proxy.state;
   badge($("proxyState"), L["px_" + px] || px, px === "ok" ? "ok" : (px === "unknown" ? "" : "warn"));
@@ -227,6 +232,15 @@ function render(s) {
   }
   $("server").textContent = s.cloudio.url || "";
   $("versions").textContent = "add-on " + (s.addonVersion || "?") + " · Home Assistant " + (s.haVersion || "?");
+}
+// CloudIO's view is only as fresh as the last heartbeat: say how old it is, next to the state.
+function tickChecked() {
+  const el = $("cloudState"); if (!el) return;
+  let note = el.querySelector(".checked");
+  if (!lastHb) { if (note) note.remove(); return; }
+  if (!note) { note = document.createElement("span"); note.className = "checked"; el.appendChild(note); }
+  const m = Math.floor(Math.max(0, Date.now() - lastHb) / 60000);
+  note.textContent = " · " + (m < 1 ? L.checkedNow : L.checkedAgo.replace("{m}", m));
 }
 function tickExpiry() {
   const m = Math.max(0, Math.ceil((expiresAt - Date.now()) / 60000));
@@ -244,7 +258,7 @@ document.addEventListener("click", async (ev) => {
   try { await fetch("cgi-bin/" + a, { method: "POST" }); } catch (e) {}
   setTimeout(() => { b.disabled = false; refresh(); }, 1500);
 });
-applyI18n(); refresh(); setInterval(refresh, 3000); setInterval(tickExpiry, 1000);
+applyI18n(); refresh(); setInterval(refresh, 3000); setInterval(tickExpiry, 1000); setInterval(tickChecked, 15000);
 </script>
 </body>
 </html>

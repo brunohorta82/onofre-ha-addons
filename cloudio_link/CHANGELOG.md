@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- O estado na CloudIO deixa de ficar desatualizado depois de emparelhar: enquanto a CloudIO não disser «Online», o
+  heartbeat é feito a cada 15 s (nos primeiros 10 min) e depois a cada 60 s, em vez de 300 s. Quando o túnel liga
+  e no botão «Verificar outra vez» há um heartbeat logo.
+  / CloudIO status no longer goes stale after pairing: heartbeats every 15 s until it says Online.
+- A página mostra há quanto tempo o estado foi verificado («verificado há X min»).
+
 ## 0.1.0
 
 - Primeira versão / first release.
