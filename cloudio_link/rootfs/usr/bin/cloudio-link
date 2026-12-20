@@ -42,6 +42,7 @@ LAST_ERROR=""
 PAIR_ID="" POLL_SECRET="" CODE="" CODE_DISPLAY="" VERIFY_URL="" VERIFY_URL_COMPLETE=""
 PAIR_EXPIRES=0 POLL_INTERVAL=5 NEXT_POLL=0 NEXT_OPEN=0
 HOUSE_ID="" HOUSE_URL="" TUNNEL_TOKEN="" HB_URL="" HB_INTERVAL=300 NEXT_HB=0
+HB_FAST=15 HB_FAST_FOR=600 FAST_HB_UNTIL=0   # quick heartbeats until CloudIO says ONLINE
 CLOUD_STATE="" CLOUD_AUTH="" LAST_HB_AT=""
 TUNNEL="down"             # down | connecting | up
 PROXY="unknown"           # unknown | ok | restart_needed | manual | ha_down
@@ -327,7 +328,21 @@ check_tunnel() {
   NEXT_TUNNEL_CHECK=$(( $(date +%s) + 10 ))
   if [[ "${STATE}" != "paired" ]]; then TUNNEL="down"; return; fi
   st="$(curl -s -m 3 "${FRPC_ADMIN}/api/status" 2>/dev/null | jq -r '[.[]?[]? | .status] | first // empty' 2>/dev/null || true)"
-  if [[ "${st}" == "running" ]]; then TUNNEL="up"; else TUNNEL="connecting"; fi
+  if [[ "${st}" == "running" ]]; then
+    # The tunnel just came up: tell CloudIO now instead of showing its old view for up to HB_INTERVAL.
+    if [[ "${TUNNEL}" != "up" ]]; then fast_heartbeats; fi
+    TUNNEL="up"
+  else
+    TUNNEL="connecting"
+  fi
+}
+
+# Heartbeat soon and keep it quick for a while, so the page follows CloudIO while it catches up.
+fast_heartbeats() {
+  local now; now="$(date +%s)"
+  FAST_HB_UNTIL=$(( now + HB_FAST_FOR ))
+  (( NEXT_HB > now + 2 )) && NEXT_HB=$(( now + 2 ))
+  return 0
 }
 
 # ------------------------------------------------------------------ heartbeat
@@ -343,6 +358,10 @@ heartbeat() {
       CLOUD_STATE="${state}" CLOUD_AUTH="${auth}" LAST_ERROR=""
       LAST_HB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       bashio::log.debug "Heartbeat: state=${state} authorization=${auth}"
+      # Not ONLINE yet (tunnel not probed, authorization pending): look again soon rather than in HB_INTERVAL.
+      if [[ "${state}" != "ONLINE" ]]; then
+        if (( now < FAST_HB_UNTIL )); then NEXT_HB=$(( now + HB_FAST )); else NEXT_HB=$(( now + 60 )); fi
+      fi
       if [[ "${auth}" == "NONE" || "${auth}" == "EXPIRED" ]]; then
         if [[ "${AUTH_NOTIFIED}" != "${auth}" ]]; then
           AUTH_NOTIFIED="${auth}"
@@ -474,7 +493,9 @@ handle_requests() {
     rm -f "${RUN}/req-restart"; restart_ha
   fi
   if [[ -f "${RUN}/req-recheck" ]]; then
-    rm -f "${RUN}/req-recheck"; check_proxy; check_tunnel; write_status
+    rm -f "${RUN}/req-recheck"; check_proxy; check_tunnel
+    [[ "${STATE}" == "paired" ]] && fast_heartbeats
+    write_status
   fi
   return 0
 }
@@ -492,6 +513,7 @@ if load_credentials; then
   write_frpc          # re-applies the Home Assistant port/SSL on every start
   restart_frpc
   NEXT_HB=$(( $(date +%s) + 10 ))
+  FAST_HB_UNTIL=$(( $(date +%s) + HB_FAST_FOR ))
 else
   rm -f "${FRPC_TOML}"
   open_pairing
